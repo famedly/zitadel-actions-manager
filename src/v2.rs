@@ -4,12 +4,11 @@
 
 //! Actions v2 sync.
 use std::{
-    collections::BTreeMap as Map,
+    collections::{BTreeMap as Map, BTreeSet as Set},
     path::{Path, PathBuf},
 };
 
 use as_variant::as_variant;
-use famedly_rust_utils::GenericCombinators;
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt as _;
 use tracing::info;
@@ -256,29 +255,51 @@ pub async fn sync<Z: ZitadelHandleV2>(
         existing_targets.insert(name, target_id);
     }
 
-    // 3. Set Executions
+    // 3. Set Executions. Targets of other callers (names not in `targets`) on
+    // the same condition are kept, so several services can share a condition.
+    // After step 2, `pre_existing_targets` holds only the targets to delete.
+    let delete_ids: Set<String> =
+        pre_existing_targets.values().map(|target| target.id.clone()).collect();
+    let own_ids: Set<String> =
+        existing_targets.values().cloned().chain(delete_ids.clone()).collect();
     let mut existing_executions = zitadel.list_executions().await?;
     existing_executions.iter_mut().for_each(|execution| execution.targets.sort());
+    // Conditions the caller does not list: only drop its targets marked for deletion.
+    let unlisted = existing_executions
+        .iter()
+        .filter(|existing| !executions.iter().any(|ex| ex.condition == existing.condition))
+        .filter_map(|existing| {
+            let targets = merge_targets(&existing.targets, &delete_ids, Vec::new());
+            (targets != existing.targets)
+                .then(|| Execution { condition: existing.condition.clone(), targets })
+        })
+        .collect::<Vec<_>>();
     for mut execution in executions.into_iter() {
-        let target_ids = execution
+        let wanted = execution
             .targets
             .iter()
             .filter_map(|name| existing_targets.get(name).cloned())
-            .collect::<Vec<_>>()
-            .mutate(|ids| ids.sort()); // TODO: figure out if targets order in a
-        // execution matters
+            .collect::<Vec<_>>();
         let condition = &execution.condition;
+        let existing_execution =
+            existing_executions.iter().find(|execution| &execution.condition == condition);
+        let target_ids = merge_targets(
+            existing_execution.map_or(&[][..], |existing| &existing.targets),
+            &own_ids,
+            wanted,
+        );
 
-        if let Some(existing_execution) =
-            existing_executions.iter().find(|execution| &execution.condition == condition)
-            && existing_execution.targets == target_ids
-        {
+        if existing_execution.is_some_and(|existing| existing.targets == target_ids) {
             info!(?condition, ?target_ids, "Triggers are unchanged, skipping");
             continue;
         }
 
         info!(?condition, ?target_ids, "Setting targets execution");
         execution.targets = target_ids;
+        zitadel.set_execution(execution).await?;
+    }
+    for execution in unlisted {
+        info!(condition = ?execution.condition, target_ids = ?execution.targets, "Removing deleted targets from execution");
         zitadel.set_execution(execution).await?;
     }
 
@@ -294,6 +315,20 @@ pub async fn sync<Z: ZitadelHandleV2>(
     info!("Sync successful");
 
     Ok(())
+}
+
+/// Target ids for a condition: the existing ids not in `own_ids` (other
+/// callers' targets) plus the caller's `wanted` ids, sorted and deduplicated.
+fn merge_targets(existing: &[String], own_ids: &Set<String>, wanted: Vec<String>) -> Vec<String> {
+    // TODO: figure out if targets order in a execution matters
+    existing
+        .iter()
+        .filter(|id| !own_ids.contains(*id))
+        .cloned()
+        .chain(wanted)
+        .collect::<Set<_>>()
+        .into_iter()
+        .collect()
 }
 
 #[instrument(skip(zitadel, target))]
@@ -522,6 +557,49 @@ t:
 
         let update = sample_target(None).to_update_target(&sample_found_target(None));
         assert_eq!(update.payload_type, None);
+    }
+
+    fn ids(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|&id| id.to_owned()).collect()
+    }
+
+    fn set(ids: &[&str]) -> Set<String> {
+        ids.iter().map(|&id| id.to_owned()).collect()
+    }
+
+    #[test]
+    fn merge_targets_keeps_foreign_targets() {
+        let merged = merge_targets(&ids(&["sum"]), &set(&["fc"]), ids(&["fc"]));
+        assert_eq!(merged, ids(&["fc", "sum"]));
+    }
+
+    #[test]
+    fn merge_targets_alternating_callers_settle() {
+        // FC syncs first on an empty condition, then SUM, then each again.
+        let after_fc = merge_targets(&[], &set(&["fc"]), ids(&["fc"]));
+        let after_sum = merge_targets(&after_fc, &set(&["sum"]), ids(&["sum"]));
+        assert_eq!(after_sum, ids(&["fc", "sum"]));
+        // Second run of each computes the stored list: sync skips the write.
+        assert_eq!(merge_targets(&after_sum, &set(&["fc"]), ids(&["fc"])), after_sum);
+        assert_eq!(merge_targets(&after_sum, &set(&["sum"]), ids(&["sum"])), after_sum);
+    }
+
+    #[test]
+    fn merge_targets_drops_only_own_removed_target() {
+        // Caller owns fc1 and fc2, keeps fc1 on this condition only.
+        let merged =
+            merge_targets(&ids(&["fc1", "fc2", "sum"]), &set(&["fc1", "fc2"]), ids(&["fc1"]));
+        assert_eq!(merged, ids(&["fc1", "sum"]));
+    }
+
+    #[test]
+    fn merge_targets_drops_target_marked_for_deletion() {
+        // Owned ids include the to-delete id; it is never wanted.
+        let merged = merge_targets(&ids(&["fc", "old", "sum"]), &set(&["fc", "old"]), ids(&["fc"]));
+        assert_eq!(merged, ids(&["fc", "sum"]));
+        // Unlisted condition: only the to-delete id goes.
+        let merged = merge_targets(&ids(&["fc", "old", "sum"]), &set(&["old"]), Vec::new());
+        assert_eq!(merged, ids(&["fc", "sum"]));
     }
 
     #[test]
